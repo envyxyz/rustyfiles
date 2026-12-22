@@ -184,7 +184,7 @@ struct DescMeasure {
     width: Pixels,
     size: Pixels,
     style: TextStyle,
-    text_system: std::sync::Arc<WindowTextSystem>,
+    text_system: std::rc::Rc<WindowTextSystem>,
 }
 
 impl DescMeasure {
