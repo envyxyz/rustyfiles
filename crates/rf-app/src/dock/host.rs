@@ -26,6 +26,7 @@
 //! shows or hides a window is made from a foreground-executor task, which runs from the message loop with nothing borrowed (this is
 //! also how GPUI's own `Window::resize` does it).
 
+use crate::settings::DockDisplaySize;
 use crate::settings::SettingsExt as _;
 use std::cell::RefCell;
 use std::rc::Rc;
@@ -115,10 +116,8 @@ pub struct Prefs {
     pub side_same: bool,
     /// Independent side-island scale in percent (75..=150).
     pub side_size: u8,
-    /// When true, the docks on the other monitors have `size`; when false, they use `other_size`.
-    pub other_same: bool,
-    /// The size on the other monitors in percent.
-    pub other_size: u8,
+    /// The displays with a size of their own, by display key; the others have `size`.
+    pub display_sizes: std::collections::BTreeMap<String, DockDisplaySize>,
     /// The right island's own buttons: their order and the hidden ones (the island draws them from the settings; kept here to see a change).
     pub status: [Vec<String>; 2],
     /// The left island's search: a field, a button, or none.
@@ -177,8 +176,7 @@ impl Prefs {
             side_tall: s.dock_side_tall,
             side_same: s.dock_side_same,
             side_size: s.dock_side_size,
-            other_same: s.dock_other_same,
-            other_size: s.dock_other_size,
+            display_sizes: s.dock_display_sizes.clone(),
             status: [s.dock_status_order.clone(), s.dock_status_hidden.clone()],
             search: s.dock_search,
             start_main_only: s.dock_start_main_only,
@@ -210,9 +208,9 @@ impl Prefs {
         self.reserve && !self.autohide
     }
 
-    /// The size setting that counts on the main monitor (`home`) or on another one.
-    fn size_for(&self, home: bool) -> super::size_pref::DockSizePref {
-        super::size_pref::monitor_size(self.size, self.other_same, self.other_size, home)
+    /// The own size of the display with this key, if it has one.
+    fn own(&self, key: &str) -> Option<DockDisplaySize> {
+        self.display_sizes.get(key).copied()
     }
 }
 
@@ -249,12 +247,12 @@ pub fn changes(old: &Prefs, new: &Prefs) -> Changes {
     Changes {
         reserve: old.reserve != new.reserve || old.position != new.position || old.edge_gap != new.edge_gap,
         city: old.city != new.city || old.location != new.location,
-        size: old.size != new.size || old.position != new.position || old.other_same != new.other_same || old.other_size != new.other_size,
+        size: old.size != new.size || old.position != new.position || old.display_sizes != new.display_sizes,
         monitors: old.all_monitors != new.all_monitors,
         apps: old.apps_where != new.apps_where || old.pins_left != new.pins_left || old.pins_main_only != new.pins_main_only || old.window_titles != new.window_titles,
         // (a new corner radius: the islands' windows take new regions and their glass new corners, as when their height changes)
         side: old.side_tall != new.side_tall || old.radius != new.radius || old.edge_gap != new.edge_gap || old.position != new.position || old.apps_left != new.apps_left || old.left_centre != new.left_centre,
-        side_size: old.side_same != new.side_same || old.side_size != new.side_size,
+        side_size: old.side_same != new.side_same || old.side_size != new.side_size || old.display_sizes != new.display_sizes,
         status: old.status != new.status || old.position != new.position,
         search: old.search != new.search || old.start_main_only != new.start_main_only || old.position != new.position,
         autohide: old.autohide != new.autohide,
@@ -356,11 +354,61 @@ pub fn insets_on(mon: MonId, kind: Kind, cx: &App) -> Insets {
     insets
 }
 
+/// A display that has a dock, for the per-display size settings.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DockDisplay {
+    /// What `Settings::dock_display_sizes` is keyed by.
+    pub key: String,
+    pub primary: bool,
+    pub width: i32,
+    pub height: i32,
+    pub scale_pct: u32,
+}
+
+/// The displays that have a dock, the primary one first. In a process without the dock's host (the main app's Settings), the displays
+/// that would have one.
+pub fn dock_displays(cx: &App) -> Vec<DockDisplay> {
+    let display = |key: String, primary: bool, m: &MonitorInfo| DockDisplay { key, primary, width: m.rect.width(), height: m.rect.height(), scale_pct: (m.dpi * 100 + 48) / 96 };
+    if let Some(h) = cx.try_global::<Host>() {
+        return h.docks.iter().filter_map(|d| h.area_of(d).map(|(m, _)| display(d.key.clone(), d.id.is_home(), &m))).collect();
+    }
+    let all = cx.try_global::<Settings>().is_none_or(|s| s.dock_all_monitors);
+    let list = rf_win::desktop::monitors::list();
+    monitors::displays()
+        .iter()
+        .filter(|d| d.primary || all)
+        .map(|d| display(display_key(&list, (!d.primary).then_some(d.name.as_str())), d.primary, &d.info))
+        .collect()
+}
+
+/// The stable key of a dock's display: the monitor's device path (as the desktop icon layout keys monitors), found by the device name
+/// the dock is known by (`None`: the primary monitor). The device name itself when the list has no such monitor.
+fn display_key(list: &[rf_win::desktop::monitors::MonitorInfo], name: Option<&str>) -> String {
+    list.iter()
+        .find(|m| name.map_or(m.primary, |n| m.adapter_name == n))
+        .map_or_else(|| name.unwrap_or_default().to_string(), |m| m.device_key.clone())
+}
+
+/// Reads every dock's display key again (another monitor may be the primary one now). Whether any changed.
+fn refresh_keys(cx: &mut App) -> bool {
+    let Some(host) = host_mut(cx) else { return false };
+    let list = rf_win::desktop::monitors::list();
+    let mut changed = false;
+    for d in &mut host.docks {
+        let key = display_key(&list, d.name.as_deref());
+        changed |= d.key != key;
+        d.key = key;
+    }
+    changed
+}
+
 /// ONE MONITOR'S DOCK: the value the host keeps a list of. See the top of this file.
 struct Dock {
     id: MonId,
     /// The device name of a secondary dock's monitor (`None` for the home dock, which follows the primary monitor whatever it is called).
     name: Option<String>,
+    /// The display's stable key ([`display_key`]), which its own size is stored under; read again on every layout change.
+    key: String,
     /// The monitor as this dock was last placed for. The home dock's is only kept for the rectangle lists; it asks the system watcher for
     /// its area (the band) every time.
     monitor: MonitorInfo,
@@ -483,21 +531,21 @@ impl Host {
     /// The layout for a dock's display as it is now.
     fn compute_geo(&self, dock: &Dock) -> Option<Geo> {
         let (mon, area) = self.area_of(dock)?;
-        let size = fitted_factor(&self.prefs, &mon, dock.id.is_home());
-        let side_size = fitted_side_factor(&self.prefs, &mon, dock.id.is_home());
+        let size = fitted_factor(&self.prefs, &mon, self.prefs.own(&dock.key));
+        let side_size = fitted_side_factor(&self.prefs, &mon, self.prefs.own(&dock.key));
         Some(geo_for(&mon, area, dock.widths, size, side_size, self.prefs.side_tall, self.prefs.apps_left, self.prefs.left_centre, self.prefs.position))
     }
 
     /// The scale and the size factor a dock is drawn at.
     fn scale_size_of(&self, dock: &Dock) -> Option<(f32, f32)> {
         let (mon, _) = self.area_of(dock)?;
-        Some((mon.scale(), fitted_factor(&self.prefs, &mon, dock.id.is_home())))
+        Some((mon.scale(), fitted_factor(&self.prefs, &mon, self.prefs.own(&dock.key))))
     }
 
     /// The scale and the side-island size factor a dock is drawn at.
     fn scale_side_size_of(&self, dock: &Dock) -> Option<(f32, f32)> {
         let (mon, _) = self.area_of(dock)?;
-        Some((mon.scale(), fitted_side_factor(&self.prefs, &mon, dock.id.is_home())))
+        Some((mon.scale(), fitted_side_factor(&self.prefs, &mon, self.prefs.own(&dock.key))))
     }
 
     /// What a dock holds at its width now (the home dock: everything, at every width).
@@ -506,8 +554,8 @@ impl Host {
             return Content::HOME;
         }
         let Some((mon, area)) = self.area_of(dock) else { return dock.content };
-        let unit = rf_win::dock::size::unit(mon.scale(), fitted_factor(&self.prefs, &mon, false)).max(0.01);
-        let side_unit = rf_win::dock::size::unit(mon.scale(), fitted_side_factor(&self.prefs, &mon, false)).max(0.01);
+        let unit = rf_win::dock::size::unit(mon.scale(), fitted_factor(&self.prefs, &mon, self.prefs.own(&dock.key))).max(0.01);
+        let side_unit = rf_win::dock::size::unit(mon.scale(), fitted_side_factor(&self.prefs, &mon, self.prefs.own(&dock.key))).max(0.01);
         // (on the right edge the side islands stand, and are measured along it: issue 2192)
         let vertical = self.prefs.position == DockEdge::Right;
         let (left_field, right_with_bell) = plan::secondary_lengths(vertical, Search::Field, self.clock_width, true);
@@ -569,15 +617,16 @@ fn geo_for(mon: &MonitorInfo, area: Rect, widths: Widths, size: f32, side_size: 
 
 /// The size factor the dock is drawn at on this monitor: the setting, cut to what the screen's width can hold (`size_live::fit_to_width`).
 /// The ONE place the setting becomes a factor, so the layout, the band and the views cannot disagree about it.
-/// `home`: the main monitor's dock; the others may have a size of their own.
-fn fitted_factor(prefs: &Prefs, mon: &MonitorInfo, home: bool) -> f32 {
-    size_live::factor(size_live::fit_to_width(prefs.size_for(home).permille(), layout::edge_axes(mon.work, prefs.position).width() as f32 / mon.scale()))
+/// `own`: the display's own size, if it has one.
+fn fitted_factor(prefs: &Prefs, mon: &MonitorInfo, own: Option<DockDisplaySize>) -> f32 {
+    let permille = super::size_pref::display_size(prefs.size, own).permille();
+    size_live::factor(size_live::fit_to_width(permille, layout::edge_axes(mon.work, prefs.position).width() as f32 / mon.scale()))
 }
 
-/// The size factor the left and right islands are drawn at on this monitor: `dock_side_size` (or `dock_size` when `dock_side_same`
-/// is on), cut to what the screen's width can hold so the two side islands never overlap on a narrow display.
-fn fitted_side_factor(prefs: &Prefs, mon: &MonitorInfo, home: bool) -> f32 {
-    let permille = super::size_pref::side_permille(prefs.side_same, prefs.side_size, prefs.size_for(home));
+/// The size factor the left and right islands are drawn at on this monitor (`size_pref::display_side_permille`), cut to what the
+/// screen's width can hold so the two side islands never overlap on a narrow display.
+fn fitted_side_factor(prefs: &Prefs, mon: &MonitorInfo, own: Option<DockDisplaySize>) -> f32 {
+    let permille = super::size_pref::display_side_permille(own, prefs.side_same, prefs.side_size, prefs.size);
     size_live::factor(size_live::fit_to_width(permille, layout::edge_axes(mon.work, prefs.position).width() as f32 / mon.scale()))
 }
 
@@ -805,12 +854,13 @@ pub fn size_on(mon: MonId, cx: &App) -> f32 {
 /// independent side-island scale fitted to this monitor's width.
 pub fn side_size_on(mon: MonId, cx: &App) -> f32 {
     let Some(h) = cx.try_global::<Host>() else { return size_on(mon, cx) };
-    if h.prefs.side_same {
+    let own = h.dock(mon).and_then(|d| h.prefs.own(&d.key));
+    if h.prefs.side_same && own.is_none_or(|o| o.sides_follow) {
         return size_on(mon, cx);
     }
     h.dock(mon)
         .and_then(|d| h.scale_side_size_of(d))
-        .map_or_else(|| rf_win::dock::size::sane(size_live::factor(super::size_pref::side_permille(h.prefs.side_same, h.prefs.side_size, h.prefs.size_for(mon.is_home())))), |(_, s)| rf_win::dock::size::sane(s))
+        .map_or_else(|| rf_win::dock::size::sane(size_live::factor(super::size_pref::display_side_permille(own, h.prefs.side_same, h.prefs.side_size, h.prefs.size))), |(_, s)| rf_win::dock::size::sane(s))
 }
 
 /// The environment of the dock on this monitor: the system's look (shared) with this monitor's scale and size. The home dock's is the
@@ -1489,7 +1539,10 @@ pub(super) fn bring_up(mon: MonId, cx: &mut App) {
 
 /// Puts the (re)read system facts where the views and the glass can see them. `scale` is the home monitor's.
 fn publish_env(scale: f32, cx: &mut App) {
-    let size = cx.try_global::<Host>().map_or(1.0, |h| h.area().map_or_else(|| h.prefs.size.factor(), |(m, _)| fitted_factor(&h.prefs, &m, true)));
+    let size = cx.try_global::<Host>().map_or(1.0, |h| {
+        let own = h.prefs.own(&h.home().key);
+        h.area().map_or_else(|| super::size_pref::display_size(h.prefs.size, own).factor(), |(m, _)| fitted_factor(&h.prefs, &m, own))
+    });
     let env = Env::read_sized(scale, size);
     let changed = cx.try_global::<Env>().is_none_or(|old| *old != env);
     cx.set_global(env);
@@ -1572,8 +1625,8 @@ fn apply_home_reserve(cx: &mut App) {
         // the band is the dock's own height and margins: it follows the size (and any enlarged side islands) too
         let (unit, side_unit) = host.area().map_or((1.0, 1.0), |(m, _)| {
             (
-                rf_win::dock::size::unit(m.scale(), fitted_factor(&host.prefs, &m, true)),
-                rf_win::dock::size::unit(m.scale(), fitted_side_factor(&host.prefs, &m, true)),
+                rf_win::dock::size::unit(m.scale(), fitted_factor(&host.prefs, &m, host.prefs.own(&host.home().key))),
+                rf_win::dock::size::unit(m.scale(), fitted_side_factor(&host.prefs, &m, host.prefs.own(&host.home().key))),
             )
         });
         // (the thin band while the thin dock's setting is on, whatever the windows do: see thin.rs)
@@ -1595,14 +1648,21 @@ fn on_system_event(ev: SystemEvent, cx: &mut App) {
         SystemEvent::LayoutChanged => {
             let scale = cx.try_global::<Host>().and_then(|h| h.area()).map_or(1.0, |(m, _)| m.scale());
             let scale_changed = cx.try_global::<Env>().is_none_or(|e| (e.scale - scale).abs() > 0.001);
+            // (another primary monitor: a dock may be on a display with another size of its own now)
+            let resized = refresh_keys(cx) && cx.try_global::<Host>().is_some_and(|h| !h.prefs.display_sizes.is_empty());
             publish_env(scale, cx);
-            if scale_changed {
+            if scale_changed || resized {
                 // the reserved band is in device px
                 apply_reserve(cx);
                 // and so are the icons: they were asked for at the old scale's pixels (kept on show until the new arrive)
-                if let Some(middle) = cx.try_global::<Host>().and_then(|h| h.home().middle.clone()) {
-                    middle.update(cx, |v, cx| v.size_changed(cx));
+                for (id, middle) in middle_islands(cx) {
+                    if id.is_home() || resized {
+                        middle.update(cx, |v, cx| v.size_changed(cx));
+                    }
                 }
+            }
+            if resized {
+                cx.refresh_windows();
             }
             // the other monitors' docks: opened for a monitor that came, closed for one that went, placed again for one that changed
             let moved = sync_docks(cx);
@@ -1784,6 +1844,7 @@ fn open_dock(d: &monitors::Display, cx: &mut App) {
     let mut dock = Dock {
         id,
         name: Some(d.name.clone()),
+        key: display_key(&rf_win::desktop::monitors::list(), Some(&d.name)),
         monitor: d.info,
         placed: Vec::new(),
         left: None,
@@ -2677,12 +2738,11 @@ fn apply_reloaded(fresh: Option<Settings>, stamp: Option<SystemTime>, cx: &mut A
     let ch = changes(&host.prefs, &new);
     let popup_changed = host.prefs.popup_no_glass != new.popup_no_glass;
     // (no island watches the app's theme: the dock is drawn again when it follows the theme or just stopped)
-    // (nor is the other monitors' size part of the home environment, whose change is what redraws the views)
+    // (nor are the other displays' sizes part of the home environment, whose change is what redraws the views)
     let repaint = host.prefs.app_theme
         || new.app_theme
         || host.prefs.text_color != new.text_color
-        || host.prefs.other_same != new.other_same
-        || host.prefs.other_size != new.other_size;
+        || host.prefs.display_sizes != new.display_sizes;
     rf_win::dock::layout::set_radius(new.radius as f32);
     rf_win::dock::layout::set_edge_gap(new.edge_gap as f32);
     // (before the middle islands give their widths again: `ch.apps`)
@@ -3029,8 +3089,9 @@ pub fn run(messages: Option<UnboundedReceiver<String>>, cx: &mut App) {
         return;
     };
     let scale = monitor.scale();
-    let size = fitted_factor(&prefs, &monitor, true);
-    let side_size = fitted_side_factor(&prefs, &monitor, true);
+    let key = display_key(&rf_win::desktop::monitors::list(), None);
+    let size = fitted_factor(&prefs, &monitor, prefs.own(&key));
+    let side_size = fitted_side_factor(&prefs, &monitor, prefs.own(&key));
     let env = Env::read_sized(scale, size);
     cx.set_global(env);
 
@@ -3041,6 +3102,7 @@ pub fn run(messages: Option<UnboundedReceiver<String>>, cx: &mut App) {
     let mut home = Dock {
         id: MonId::HOME,
         name: None,
+        key,
         monitor,
         placed: Vec::new(),
         left: None,
@@ -3321,7 +3383,7 @@ pub fn run(messages: Option<UnboundedReceiver<String>>, cx: &mut App) {
 
 #[cfg(test)]
 mod tests {
-    use super::{Changes, Geo, Kind, MonId, Prefs, Settings, changes, file_changed, lowered, lowered_rect, panel_is_hit, region_differs, side_drop, slide_at, slide_delay, slide_enters_other, slide_offset, spring, switch_stops, HIDE_FOR, SHOW_FOR, STAGGER};
+    use super::{Changes, DockDisplaySize, Geo, Kind, MonId, Prefs, Settings, changes, file_changed, lowered, lowered_rect, panel_is_hit, region_differs, side_drop, slide_at, slide_delay, slide_enters_other, slide_offset, spring, switch_stops, HIDE_FOR, SHOW_FOR, STAGGER};
     use super::DockEdge;
 
     /// A dock hides for a full-screen program, except in the moment after it was brought up over one for the Start panel.
@@ -3398,7 +3460,7 @@ mod tests {
     }
 
     fn prefs(reserve: bool, city: &str) -> Prefs {
-        Prefs { reserve, maximized_backdrop: Default::default(), backdrop_always: false, hide_maximized: false, position: rf_win::dock::layout::DockEdge::Bottom, city: city.into(), location: false, size: Default::default(), all_monitors: true, apps_where: crate::settings::DockAppsWhere::All, pins_left: false, apps_left: false, left_centre: None, side_tall: false, side_same: true, side_size: 100, other_same: true, other_size: 100, status: Default::default(), search: Default::default(), start_main_only: false, autohide: false, opaque: false, window_titles: false, opacity: None, app_theme: false, theme_solid: false, popup_no_glass: false, radius: 24, edge_gap: 4, magnify: crate::settings::DockMagnify::Full, text_color: None, pins_main_only: false }
+        Prefs { reserve, maximized_backdrop: Default::default(), backdrop_always: false, hide_maximized: false, position: rf_win::dock::layout::DockEdge::Bottom, city: city.into(), location: false, size: Default::default(), all_monitors: true, apps_where: crate::settings::DockAppsWhere::All, pins_left: false, apps_left: false, left_centre: None, side_tall: false, side_same: true, side_size: 100, display_sizes: Default::default(), status: Default::default(), search: Default::default(), start_main_only: false, autohide: false, opaque: false, window_titles: false, opacity: None, app_theme: false, theme_solid: false, popup_no_glass: false, radius: 24, edge_gap: 4, magnify: crate::settings::DockMagnify::Full, text_color: None, pins_main_only: false }
     }
 
     fn monitor(rect: Rect, work: Rect) -> rf_win::dock::MonitorInfo {
@@ -3611,8 +3673,8 @@ mod tests {
         assert!(changes(&base, &Prefs { window_titles: true, ..base.clone() }).apps, "task buttons lay the middle island out again");
         let tall = Prefs { side_tall: true, ..base.clone() };
         assert_eq!(changes(&base, &tall), Changes { reserve: false, city: false, size: false, monitors: false, apps: false, side: true, side_size: false, status: false, search: false, autohide: false, opaque: false, magnify: false, opacity: false, position: false });
-        for other in [Prefs { other_same: false, ..base.clone() }, Prefs { other_size: 125, ..base.clone() }] {
-            assert!(changes(&base, &other).size, "the other monitors' docks are laid out again");
+        for other in [Prefs { display_sizes: [("d".to_string(), DockDisplaySize { size: 125, sides_follow: true })].into(), ..base.clone() }] {
+            assert!(changes(&base, &other).size, "the displays' docks are laid out again");
         }
         let bigger_sides = Prefs { side_size: 125, ..base.clone() };
         assert_eq!(changes(&base, &bigger_sides), Changes { reserve: false, city: false, size: false, monitors: false, apps: false, side: false, side_size: true, status: false, search: false, autohide: false, opaque: false, magnify: false, opacity: false, position: false });

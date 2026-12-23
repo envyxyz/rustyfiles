@@ -7,6 +7,7 @@
 //! as the factor it meant, a number as a number cut to the range (zero, negative and huge ones too), and anything else (a name nobody
 //! knows, NaN, a list) as the default.
 
+use crate::DockDisplaySize;
 use std::fmt;
 
 use rf_win::dock::size_live as live;
@@ -73,11 +74,21 @@ pub fn side_permille(same: bool, side_size: u8, dock_size: DockSizePref) -> u16 
     if same || side_size == 0 { dock_size.permille() } else { live::clamp(u16::from(side_size) * 10) }
 }
 
-/// The Dock's size on one monitor. A logical size looks bigger on the glass of a large low-density screen than on a laptop's,
-/// so the other monitors may have their own (`dock_other_same` off, `dock_other_size` in percent). The main monitor (`home`)
-/// always has `dock_size`, as has every monitor when `other_size` is 0 in a hand-edited file.
-pub fn monitor_size(dock_size: DockSizePref, other_same: bool, other_size: u8, home: bool) -> DockSizePref {
-    if home || other_same || other_size == 0 { dock_size } else { DockSizePref::from_permille(u16::from(other_size) * 10) }
+/// The middle island's size on one display: its own (`Settings::dock_display_sizes`) or, without one, `dock_size`.
+pub fn display_size(dock_size: DockSizePref, own: Option<DockDisplaySize>) -> DockSizePref {
+    match own {
+        Some(o) if o.size != 0 => DockSizePref::from_permille(u16::from(o.size) * 10),
+        _ => dock_size,
+    }
+}
+
+/// The side islands' size on one display, in thousandths: the display's own when its side islands follow it, else the rule for all
+/// displays ([`side_permille`], relative to `dock_size`).
+pub fn display_side_permille(own: Option<DockDisplaySize>, side_same: bool, side_size: u8, dock_size: DockSizePref) -> u16 {
+    match own {
+        Some(o) if o.sides_follow && o.size != 0 => display_size(dock_size, own).permille(),
+        _ => side_permille(side_same, side_size, dock_size),
+    }
 }
 
 /// Reserved screen band thickness (device px): at least tall enough for the middle island's band, and also tall enough for
@@ -138,8 +149,8 @@ impl<'de> Deserialize<'de> for DockSizePref {
 
 #[cfg(test)]
 mod tests {
-    use super::DockSizePref;
-    use crate::Settings;
+    use super::{DockSizePref, display_side_permille, display_size};
+    use crate::{DockDisplaySize, Settings};
 
     fn read(line: &str) -> Settings {
         Settings::parse_lenient_pub(line).unwrap()
@@ -232,23 +243,29 @@ mod tests {
     }
 
     #[test]
-    fn the_other_monitors_have_their_own_size_only_when_asked() {
-        let dock = DockSizePref::from_permille(850);
-        let size = |same, other, home| super::monitor_size(dock, same, other, home).permille();
-        assert_eq!(size(true, 125, false), 850);
-        assert_eq!(size(false, 125, true), 850, "the main monitor keeps dock_size");
-        assert_eq!(size(false, 125, false), 1250);
-        assert_eq!(size(false, 0, false), 850);
-        assert_eq!(size(false, 10, false), 500);
-        assert_eq!(size(false, 250, false), 1500);
-        // side islands that follow the Dock follow the size of their own monitor; independent ones do not
-        let other = super::monitor_size(dock, false, 70, false);
-        assert_eq!(super::side_permille(true, 125, other), 700);
-        assert_eq!(super::side_permille(false, 125, other), 1250);
-        assert!(Settings::default().dock_other_same);
-        assert_eq!(Settings::default().dock_other_size, 100);
-        let s = read("dock_other_same = false\ndock_other_size = 70\n");
-        assert!(!s.dock_other_same);
-        assert_eq!(s.dock_other_size, 70);
+    fn a_display_has_its_own_size_only_when_it_has_an_entry() {
+        let dock = DockSizePref::from_permille(1200);
+        let own = |size, sides_follow| Some(DockDisplaySize { size, sides_follow });
+        assert_eq!(display_size(dock, None), dock);
+        assert_eq!(display_size(dock, own(0, true)), dock);
+        assert_eq!(display_size(dock, own(80, false)).permille(), 800);
+        assert_eq!(display_size(dock, own(255, false)).permille(), 1500);
+        // the side islands follow the display's size only when asked, else the rule for all displays
+        assert_eq!(display_side_permille(own(80, true), false, 110, dock), 800);
+        assert_eq!(display_side_permille(own(80, false), false, 110, dock), 1100);
+        assert_eq!(display_side_permille(own(80, false), true, 110, dock), 1200);
+        assert_eq!(display_side_permille(None, false, 110, dock), 1100);
+        assert_eq!(display_side_permille(own(0, true), false, 110, dock), 1100);
+    }
+
+    #[test]
+    fn the_display_sizes_round_trip_with_device_path_keys() {
+        let key = r"\\?\DISPLAY#GSM5B09#4&1a2b&0&UID4352#{e6f07b5f-ee97-4a90-b076-33f57bf4eaa7}".to_string();
+        let mut s = Settings::default();
+        assert!(s.dock_display_sizes.is_empty());
+        s.dock_display_sizes.insert(key.clone(), DockDisplaySize { size: 80, sides_follow: true });
+        s.dock_display_sizes.insert(r"\\.\DISPLAY2".into(), DockDisplaySize { size: 125, sides_follow: false });
+        let back = read(&toml::to_string_pretty(&s).unwrap());
+        assert_eq!(back.dock_display_sizes, s.dock_display_sizes);
     }
 }

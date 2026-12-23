@@ -242,8 +242,12 @@ fn band_thickness(cx: &App) -> Option<i32> {
         return None;
     }
     let m = rf_win::dock::primary_monitor()?;
-    let unit = rf_win::dock::size::unit(m.scale(), s.dock_size.factor());
-    let side_factor = rf_win::dock::size_live::factor(crate::dock::size_pref::side_permille(s.dock_side_same, s.dock_side_size, s.dock_size));
+    // (the primary display may have a size of its own)
+    let own = (!s.dock_display_sizes.is_empty()).then(|| {
+        crate::dock::dock_displays(cx).iter().find(|d| d.primary).and_then(|d| s.dock_display_sizes.get(&d.key).copied())
+    }).flatten();
+    let unit = rf_win::dock::size::unit(m.scale(), rf_win::dock::size_live::factor(crate::dock::size_pref::display_size(s.dock_size, own).permille()));
+    let side_factor = rf_win::dock::size_live::factor(crate::dock::size_pref::display_side_permille(own, s.dock_side_same, s.dock_side_size, s.dock_size));
     let side_unit = rf_win::dock::size::unit(m.scale(), side_factor);
     Some(crate::dock::size_pref::band_thickness_for(unit, side_unit, s.dock_position == crate::settings::DockPosition::Right, false))
 }
