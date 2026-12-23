@@ -23,10 +23,14 @@ pub trait WindowOps {
     fn order(&self, top_to_bottom: &[Hwnd]);
     /// The cover windows go above the windows that stayed (`true`) or back to their place (`false`).
     fn raise_desktop(&self, raised: bool);
-    /// The screen (its monitor handle) the mouse is on.
-    fn cursor_screen(&self) -> Option<isize>;
+    /// The screen (its device name: Windows may hand a monitor a new handle after a replug or sleep) the mouse is on.
+    fn cursor_screen(&self) -> Option<String>;
     /// The screen a window is on.
-    fn screen_of(&self, hwnd: Hwnd) -> Option<isize>;
+    fn screen_of(&self, hwnd: Hwnd) -> Option<String>;
+    /// The window with the keyboard (the owner, for a dialog).
+    fn foreground(&self) -> Option<Hwnd>;
+    /// Gives the keyboard to the desktop of this screen, without moving any window.
+    fn focus_desktop(&self, screen: &str);
 }
 
 /// Show Desktop / Minimize All over some [`WindowOps`].
@@ -97,9 +101,21 @@ impl<O: WindowOps> Driver<O> {
         }
         let Some(screen) = self.ops.cursor_screen() else { return };
         let mut z = self.ops.z_order();
-        z.retain(|w| is_candidate(w, Kind::ShowDesktop) && self.ops.screen_of(w.hwnd) == Some(screen));
-        let now = self.ops.now(self.screens.remembered(screen));
-        let action = self.screens.toggle(screen, &z, &now);
+        z.retain(|w| is_candidate(w, Kind::ShowDesktop) && self.ops.screen_of(w.hwnd).as_deref() == Some(screen.as_str()));
+        let now = self.ops.now(self.screens.remembered(&screen));
+        let action = self.screens.toggle(&screen, &z, &now);
+        // (minimizing without activating leaves the keyboard on a window no longer seen: typing and Alt+F4 would reach it)
+        let lose_focus = matches!(&action, Action::Minimize { windows, .. } if self.ops.foreground().is_some_and(|f| windows.contains(&f)));
+        self.run(action);
+        if lose_focus {
+            self.ops.focus_desktop(&screen);
+        }
+    }
+
+    /// Brings back what was put away one screen at a time (the setting went off).
+    pub fn restore_screens(&mut self) {
+        let now = self.ops.now(&self.screens.all_remembered());
+        let action = self.screens.restore_all(&now);
         self.run(action);
     }
 
@@ -221,13 +237,44 @@ impl WindowOps for SystemOps {
         super::cover::reinsert_all();
     }
 
-    fn cursor_screen(&self) -> Option<isize> {
-        crate::switcher::source::monitor_at_cursor().map(|m| m.handle)
+    fn cursor_screen(&self) -> Option<String> {
+        crate::switcher::source::monitor_at_cursor().and_then(|m| device_name(m.handle))
     }
 
-    fn screen_of(&self, hwnd: Hwnd) -> Option<isize> {
-        crate::dock::monitors::monitor_of_window(hwnd)
+    fn screen_of(&self, hwnd: Hwnd) -> Option<String> {
+        crate::dock::monitors::monitor_of_window(hwnd).and_then(device_name)
     }
+
+    fn foreground(&self) -> Option<Hwnd> {
+        use windows::Win32::UI::WindowsAndMessaging::{GA_ROOTOWNER, GetAncestor, GetForegroundWindow};
+        let w = unsafe { GetAncestor(GetForegroundWindow(), GA_ROOTOWNER) };
+        (!w.0.is_null()).then_some(w.0 as isize)
+    }
+
+    fn focus_desktop(&self, screen: &str) {
+        use windows::Win32::Foundation::HWND;
+        use windows::Win32::UI::WindowsAndMessaging::{GetShellWindow, SetForegroundWindow};
+        // our cover of this screen where there is one (activating it leaves it directly above the desktop, under every program),
+        // else the shell's desktop window
+        match super::cover::all().into_iter().find(|&c| self.screen_of(c).as_deref() == Some(screen)) {
+            Some(cover) => super::cover::activate(cover),
+            None => {
+                let shell: HWND = unsafe { GetShellWindow() };
+                if !shell.0.is_null() {
+                    let _ = unsafe { SetForegroundWindow(shell) };
+                }
+            }
+        }
+    }
+}
+
+/// The device name (`\\.\DISPLAY1`) of a monitor handle.
+fn device_name(monitor: isize) -> Option<String> {
+    use windows::Win32::Graphics::Gdi::{GetMonitorInfoW, HMONITOR, MONITORINFO, MONITORINFOEXW};
+    let mut mi = MONITORINFOEXW::default();
+    mi.monitorInfo.cbSize = size_of::<MONITORINFOEXW>() as u32;
+    let ok = unsafe { GetMonitorInfoW(HMONITOR(monitor as *mut _), &mut mi as *mut MONITORINFOEXW as *mut MONITORINFO) }.as_bool();
+    ok.then(|| crate::wide::from_wide(&mi.szDevice))
 }
 
 /// Puts `top_to_bottom` in that order, each right under the one before it, and activates the first. Windows that are gone or hung
@@ -260,12 +307,14 @@ mod tests {
         log: RefCell<Vec<String>>,
         /// The screen the mouse is on. A window is on the screen of its tens: 10, 11 on screen 1, 20 on screen 2.
         cursor: std::cell::Cell<isize>,
+        /// The window with the keyboard.
+        focus: std::cell::Cell<Option<Hwnd>>,
     }
 
     impl Fake {
         fn new(handles: &[Hwnd]) -> Fake {
             let z = handles.iter().map(|&h| Win { hwnd: h, visible: true, cloaked: false, tool_window: false, minimizable: true, minimized: false, ours: false, shell: false, speck: false }).collect();
-            Fake { z: RefCell::new(z), log: RefCell::new(Vec::new()), cursor: std::cell::Cell::new(1) }
+            Fake { z: RefCell::new(z), log: RefCell::new(Vec::new()), cursor: std::cell::Cell::new(1), focus: Default::default() }
         }
         fn set(&self, h: Hwnd, f: impl FnOnce(&mut Win)) {
             if let Some(w) = self.z.borrow_mut().iter_mut().find(|w| w.hwnd == h) {
@@ -299,11 +348,17 @@ mod tests {
         fn raise_desktop(&self, raised: bool) {
             self.log.borrow_mut().push(format!("desktop {}", if raised { "up" } else { "down" }));
         }
-        fn cursor_screen(&self) -> Option<isize> {
-            Some(self.cursor.get())
+        fn cursor_screen(&self) -> Option<String> {
+            Some(self.cursor.get().to_string())
         }
-        fn screen_of(&self, hwnd: Hwnd) -> Option<isize> {
-            Some(hwnd / 10)
+        fn screen_of(&self, hwnd: Hwnd) -> Option<String> {
+            Some((hwnd / 10).to_string())
+        }
+        fn foreground(&self) -> Option<Hwnd> {
+            self.focus.get()
+        }
+        fn focus_desktop(&self, screen: &str) {
+            self.log.borrow_mut().push(format!("focus desktop {screen}"));
         }
     }
 
@@ -333,6 +388,27 @@ mod tests {
         d.ops.cursor.set(2);
         d.toggle_on_cursor_screen();
         assert_eq!(d.ops.log()[7..], ["restore 21", "restore 20", "order [20, 21]"]);
+    }
+
+    #[test]
+    fn the_keyboard_leaves_a_window_only_when_it_is_put_away() {
+        let mut d = Driver::new(Fake::new(&[10, 20]));
+        d.ops.focus.set(Some(20));
+        d.toggle_on_cursor_screen();
+        assert_eq!(d.ops.log(), ["min 10"], "the focused window is on the other screen");
+        d.ops.cursor.set(2);
+        d.toggle_on_cursor_screen();
+        assert_eq!(d.ops.log()[1..], ["min 20", "focus desktop 2"]);
+    }
+
+    #[test]
+    fn with_the_setting_off_what_was_put_away_per_screen_comes_back() {
+        let mut d = Driver::new(Fake::new(&[10, 20]));
+        d.restore_screens();
+        assert!(d.ops.log().is_empty());
+        d.toggle_on_cursor_screen();
+        d.restore_screens();
+        assert_eq!(d.ops.log()[1..], ["restore 10", "order [10]"]);
     }
 
     #[test]

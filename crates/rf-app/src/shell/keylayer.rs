@@ -495,11 +495,25 @@ impl Actions for GpuiActions<'_> {
 /// Dock's button, its menu and its corners, which do not all have the settings at hand).
 static ONE_SCREEN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
+/// Our Show Desktop's memory of the windows it minimized.
+static DRIVER: parking_lot::Mutex<Option<rf_win::desktop::showdesktop::Driver<rf_win::desktop::showdesktop::SystemOps>>> = parking_lot::Mutex::new(None);
+
+/// The setting above went off: what was put away one screen at a time comes back (nothing else would bring it back).
+fn restore_screens() {
+    let spawned = std::thread::Builder::new().name("rf-show-desktop".into()).spawn(|| {
+        if let Some(driver) = DRIVER.lock().as_mut() {
+            driver.restore_screens();
+        }
+    });
+    if let Err(e) = spawned {
+        log::warn!("win+d: the thread did not start: {e}");
+    }
+}
+
 /// Our Show Desktop. The driver remembers which windows it minimized, so it lives as long as the process; the work is done on a thread
 /// of its own (it enumerates every window and asks each to minimize or restore, without waiting).
 pub(crate) fn toggle_show_desktop() {
     use rf_win::desktop::showdesktop::{Driver, SystemOps};
-    static DRIVER: parking_lot::Mutex<Option<Driver<SystemOps>>> = parking_lot::Mutex::new(None);
     let spawned = std::thread::Builder::new().name("rf-show-desktop".into()).spawn(|| {
         // Over Explorer's own desktop (no cover of ours): Explorer's Show Desktop. Ours minimizes the windows that have a minimize box
         // and then raises OUR desktop above the rest; without our desktop there was nothing to raise, so a program with no minimize
@@ -651,7 +665,9 @@ fn apply(cx: &mut App, role: Role) {
     };
     // (beside Explorer Win+D is Windows' own, which clears every screen: with this setting it is taken there too)
     let one_screen = role == Role::Dock && win && cx.try_global::<Settings>().is_some_and(|s| s.shell_win_d_one_screen);
-    ONE_SCREEN.store(one_screen, std::sync::atomic::Ordering::Relaxed);
+    if ONE_SCREEN.swap(one_screen, std::sync::atomic::Ordering::Relaxed) && !one_screen {
+        restore_screens();
+    }
     let dock_enabled = dock_in_charge(role, cx.try_global::<Settings>().is_some_and(|s| s.dock_enabled), DOCK_ANSWERS.load(std::sync::atomic::Ordering::Relaxed));
     let win_e = win_e_wanted(role, rf_win::default_fm::is_enabled(rf_win::default_fm::CLASSES), dock_enabled);
     let task_manager = task_manager_wanted(role, cx.try_global::<Settings>().is_some_and(|s| s.hypertask_key), hypertask_installed(), dock_enabled);
