@@ -373,12 +373,24 @@ pub fn dock_displays(cx: &App) -> Vec<DockDisplay> {
         return h.docks.iter().filter_map(|d| h.area_of(d).map(|(m, _)| display(d.key.clone(), d.id.is_home(), &m))).collect();
     }
     let all = cx.try_global::<Settings>().is_none_or(|s| s.dock_all_monitors);
-    let list = rf_win::desktop::monitors::list();
-    monitors::displays()
-        .iter()
-        .filter(|d| d.primary || all)
-        .map(|d| display(display_key(&list, (!d.primary).then_some(d.name.as_str())), d.primary, &d.info))
-        .collect()
+    // The settings page asks on every frame: the monitors are only listed again once a second.
+    thread_local!(static LAST: std::cell::RefCell<Option<(std::time::Instant, bool, Vec<DockDisplay>)>> = Default::default());
+    LAST.with_borrow_mut(|last| {
+        if let Some((at, was, found)) = last
+            && *was == all
+            && at.elapsed() < std::time::Duration::from_secs(1)
+        {
+            return found.clone();
+        }
+        let list = rf_win::desktop::monitors::list();
+        let found: Vec<DockDisplay> = monitors::displays()
+            .iter()
+            .filter(|d| d.primary || all)
+            .map(|d| display(display_key(&list, (!d.primary).then_some(d.name.as_str())), d.primary, &d.info))
+            .collect();
+        *last = Some((std::time::Instant::now(), all, found.clone()));
+        found
+    })
 }
 
 /// The stable key of a dock's display: the monitor's device path (as the desktop icon layout keys monitors), found by the device name
