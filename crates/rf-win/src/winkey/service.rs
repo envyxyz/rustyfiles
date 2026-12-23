@@ -179,6 +179,8 @@ pub struct KeyService<F: KeyFeed> {
     combos: bool,
     /// Win+E alone is wanted (see `set_win_e`).
     win_e: bool,
+    /// Win+D alone is wanted (see `set_win_d`).
+    win_d: bool,
     /// Win+1 .. Win+9 are wanted (see `set_digits`).
     digits: bool,
     /// Win+S and Win+Q are wanted (see `set_search`).
@@ -226,6 +228,7 @@ impl<F: KeyFeed> KeyService<F> {
             gave_up_at: None,
             combos: false,
             win_e: false,
+            win_d: false,
             digits: false,
             search: false,
             panels: (false, false),
@@ -284,6 +287,7 @@ impl<F: KeyFeed> KeyService<F> {
             shared.set_wanted(win_key, own_switcher);
             shared.set_combos(self.combos);
             shared.set_win_e(self.win_e);
+            shared.set_win_d(self.win_d);
             shared.set_digits(self.digits);
             shared.set_search(self.search);
             shared.set_panels(self.panels.0, self.panels.1);
@@ -370,6 +374,14 @@ impl<F: KeyFeed> KeyService<F> {
         self.win_e = on;
         if let Some(r) = &self.running {
             r.shared.set_win_e(on);
+        }
+    }
+
+    /// Win+D alone is taken (true), beside Explorer too. Works with the Windows key's layer, like the digits: it starts no hook.
+    pub fn set_win_d(&mut self, on: bool) {
+        self.win_d = on;
+        if let Some(r) = &self.running {
+            r.shared.set_win_d(on);
         }
     }
 

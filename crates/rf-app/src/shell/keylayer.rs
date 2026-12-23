@@ -491,6 +491,10 @@ impl Actions for GpuiActions<'_> {
 
 // ---------------------------------------------------------------- the host
 
+/// The setting "Show desktop only on the screen with my cursor", as [`apply`] last read it (Show Desktop is also asked for by the
+/// Dock's button, its menu and its corners, which do not all have the settings at hand).
+static ONE_SCREEN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 /// Our Show Desktop. The driver remembers which windows it minimized, so it lives as long as the process; the work is done on a thread
 /// of its own (it enumerates every window and asks each to minimize or restore, without waiting).
 pub(crate) fn toggle_show_desktop() {
@@ -500,6 +504,11 @@ pub(crate) fn toggle_show_desktop() {
         // Over Explorer's own desktop (no cover of ours): Explorer's Show Desktop. Ours minimizes the windows that have a minimize box
         // and then raises OUR desktop above the rest; without our desktop there was nothing to raise, so a program with no minimize
         // box (a game launcher drawing its own frame) stayed in front (issue 1811). Explorer's puts its desktop above those too.
+        // (one screen only: Explorer's cannot do that, so it is always ours, and our desktop is not raised)
+        if ONE_SCREEN.load(std::sync::atomic::Ordering::Relaxed) {
+            DRIVER.lock().get_or_insert_with(|| Driver::new(SystemOps)).toggle_on_cursor_screen();
+            return;
+        }
         let driver_busy = DRIVER.lock().as_ref().is_some_and(|d| d.showing());
         if !driver_busy && !rf_win::desktop::cover::has_covers() && rf_win::desktop::showdesktop::explorer_running() {
             match rf_win::desktop::showdesktop::explorer_toggle_desktop() {
@@ -640,6 +649,9 @@ fn apply(cx: &mut App, role: Role) {
         Role::Dock => cx.try_global::<Settings>().map_or((false, false), wanted),
         Role::Main => (false, false),
     };
+    // (beside Explorer Win+D is Windows' own, which clears every screen: with this setting it is taken there too)
+    let one_screen = role == Role::Dock && win && cx.try_global::<Settings>().is_some_and(|s| s.shell_win_d_one_screen);
+    ONE_SCREEN.store(one_screen, std::sync::atomic::Ordering::Relaxed);
     let dock_enabled = dock_in_charge(role, cx.try_global::<Settings>().is_some_and(|s| s.dock_enabled), DOCK_ANSWERS.load(std::sync::atomic::Ordering::Relaxed));
     let win_e = win_e_wanted(role, rf_win::default_fm::is_enabled(rf_win::default_fm::CLASSES), dock_enabled);
     let task_manager = task_manager_wanted(role, cx.try_global::<Settings>().is_some_and(|s| s.hypertask_key), hypertask_installed(), dock_enabled);
@@ -662,6 +674,7 @@ fn apply(cx: &mut App, role: Role) {
     let host = cx.global_mut::<KeysHost>();
     host.service.set_combos(combos);
     host.service.set_win_e(win_e);
+    host.service.set_win_d(one_screen);
     host.service.set_task_manager(task_manager);
     host.service.set_grave_left(grave_left);
     // (the dock stands in for Windows' taskbar, whose Win+1 .. Win+9 then do nothing: issue 91, beside Explorer too)
@@ -681,6 +694,9 @@ fn apply(cx: &mut App, role: Role) {
                 // (with Win+E taken for the default file manager, only the other three chords are left to Explorer)
                 line = line.replace("Win+E, Win+D, Win+R and Win+Shift+S are left to Explorer", "Win+D, Win+R and Win+Shift+S are left to Explorer");
                 line = if win || alt { format!("{line}; Win+E opens rustyfiles (the default file manager)") } else { "keys: ready - Win+E opens rustyfiles (the default file manager)".to_string() };
+            }
+            if one_screen {
+                line = format!("{line}; Win+D shows the desktop on the screen with the cursor only");
             }
             if task_manager {
                 // (Ctrl+Shift+Esc needs no other switch: the line says it, whatever else is on)
