@@ -13,7 +13,7 @@
 use futures::StreamExt;
 use gpui_kit::*;
 use rf_win::toasts::hint::{Dot, DotCount};
-use rf_win::toasts::{self, Access};
+use rf_win::toasts::{self, Access, app_mute};
 
 use super::right::RightIsland;
 
@@ -26,6 +26,8 @@ pub struct NotifState {
     right: Entity<RightIsland>,
     /// The channel the worker's thread tells through (kept so that a worker started later uses the same task).
     tx: futures::channel::mpsc::UnboundedSender<DotCount>,
+    /// Waits for the next timed mute to end.
+    unmute: Option<Task<()>>,
 }
 
 impl Global for NotifState {}
@@ -33,7 +35,7 @@ impl Global for NotifState {}
 /// Sets the state up (nothing runs yet): called once, when the right island exists.
 pub fn init(right: Entity<RightIsland>, cx: &mut App) {
     let (tx, mut rx) = futures::channel::mpsc::unbounded::<DotCount>();
-    cx.set_global(NotifState { access: Access::NotAsked, count: 0, dot: None, panel_open: false, right, tx });
+    cx.set_global(NotifState { access: Access::NotAsked, count: 0, dot: None, panel_open: false, right, tx, unmute: None });
     cx.spawn(async move |cx| {
         while let Some(c) = rx.next().await {
             cx.update(|cx| apply(c, cx));
@@ -41,6 +43,37 @@ pub fn init(right: Entity<RightIsland>, cx: &mut App) {
     })
     .detach();
     sync(cx);
+    // (with either setting: a mute that ran out while the program was not running is ended now)
+    mutes_changed(cx);
+}
+
+/// Where the muted programs are kept.
+pub fn mute_file() -> Option<std::path::PathBuf> {
+    crate::settings::app_dir().map(|d| d.join(app_mute::FILE))
+}
+
+/// Ends the mutes that are due and says how long until the next one is.
+fn end_due_mutes() -> Option<std::time::Duration> {
+    let file = mute_file()?;
+    let mut list = app_mute::load(&file);
+    let now = toasts::now_unix();
+    if app_mute::expire(&mut list, &app_mute::Registry, now) && !app_mute::save(&file, &list) {
+        log::warn!("notifications: the list of muted programs could not be written");
+    }
+    app_mute::next_wait(&list, now)
+}
+
+/// Called at start and after every mute and unmute: (re)starts the wait for the next timed one.
+pub fn mutes_changed(cx: &mut App) {
+    if !cx.has_global::<NotifState>() {
+        return;
+    }
+    let task = cx.spawn(async move |cx| {
+        while let Some(wait) = end_due_mutes() {
+            cx.background_executor().timer(wait).await;
+        }
+    });
+    cx.global_mut::<NotifState>().unmute = Some(task);
 }
 
 fn apply(c: DotCount, cx: &mut App) {

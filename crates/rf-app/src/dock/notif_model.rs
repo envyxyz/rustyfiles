@@ -25,6 +25,8 @@ pub const ITEM_H: f32 = 92.0;
 pub const GAP: f32 = 4.0;
 const MIN_H: f32 = 190.0;
 const MAX_H: f32 = 600.0;
+/// The "muted programs" row under everything else.
+pub const FOOTER_H: f32 = 32.0;
 
 // ------------------------------------------------------------------ a notification leaving
 
@@ -87,6 +89,12 @@ pub fn height(c: Content) -> f32 {
         Content::List { groups, items } => list(groups, items),
     };
     (HEADER_H + GAP + body + 2.0 * PAD).clamp(MIN_H, MAX_H)
+}
+
+/// [`height`], with the row of muted programs under the content.
+pub fn height_with(c: Content, muted: bool) -> f32 {
+    let footer = if muted { GAP + FOOTER_H } else { 0.0 };
+    (height(c) + footer).min(MAX_H)
 }
 
 /// The list's height: the headings, the rows and the gaps between them all.
@@ -250,6 +258,16 @@ mod tests {
         assert!(h(Content::List { groups: 3, items: 6 }) <= MAX_H);
         // one notification of three lines fits without scrolling: header, gap, heading, gap, the row, the padding
         assert!(h(Content::List { groups: 1, items: 1 }) >= HEADER_H + GAP + GROUP_H + GAP + (16.0 + 4.0 + 20.0 + 2.0 + 3.0 * 16.0) + 2.0 * PAD);
+    }
+
+    #[test]
+    fn the_muted_row_takes_its_room_and_the_panel_stays_within_its_limit() {
+        assert_eq!(height_with(Content::Empty, false), height(Content::Empty));
+        assert_eq!(height_with(Content::Empty, true), height(Content::Empty) + GAP + FOOTER_H);
+        assert_eq!(height_with(Content::List { groups: 30, items: 90 }, true), MAX_H);
+        for k in ["Uygulama seçenekleri", "Bildirimleri sessize al", "1 saat", "8 saat", "1 gün", "1 hafta", "Bu uygulamanın bildirimlerini kapat", "Sesi aç", "Bildirimleri aç", "Sessize alınan uygulamalar"] {
+            assert!(!tr_en(k).is_empty());
+        }
     }
 
     #[test]

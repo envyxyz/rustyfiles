@@ -7,6 +7,9 @@
 //! and its name; each notification its title, up to three lines of text and its age ("şimdi", "5 dk", "2 sa", "dün", or the date). A
 //! click on a notification starts its program (by its AppUserModelID, as the Start panel does). A small x removes that one from
 //! Windows' list and "Tümünü temizle" clears it, while `rf_win::toasts::RemoveWatch` has not caught Windows ignoring them (see there).
+//! A program's heading has a three-dots button: mute it for a while, or turn its notifications off (`rf_win::toasts::app_mute`,
+//! Windows' own per-program switch). The programs switched off are reached from a row at the bottom of the panel.
+//!
 //! With no notification: "Bildirim yok". Without the user's permission for notification access: one line and a button to Windows'
 //! privacy page; the panel never asks for the permission itself.
 //!
@@ -42,6 +45,7 @@ use rf_win::dock::clock;
 use rf_win::dock::panel::{self as geo, CloseCause};
 use rf_win::dock::startapps;
 use rf_win::toasts::listener::{self, Watch};
+use rf_win::toasts::app_mute::{self, Muted};
 use rf_win::toasts::{self, Access, Group, Snapshot, Toast};
 
 use super::cc_model::Words;
@@ -50,6 +54,7 @@ use super::look::Env;
 use super::notif_model::{self, Content, GROUP_H};
 use super::notif_state;
 use super::panel_parts::{self, Look};
+use crate::fluent_menu::{self, Item, Menu, MenuIcon};
 use crate::glass_watch::{self, PopupGlass};
 use crate::t;
 
@@ -98,6 +103,8 @@ pub struct NotifView {
     mute_gen: u64,
     /// True while a `toggle_mute` COM call is in flight on the background executor.
     mute_busy: bool,
+    /// The programs switched off from here (read from their file on open, after a change and with the ages).
+    apps_off: Vec<Muted>,
 }
 
 /// What is removed when a leaving has been shown.
@@ -134,6 +141,7 @@ impl NotifView {
             muted: false,
             mute_gen: 0,
             mute_busy: false,
+            apps_off: Vec::new(),
         }
     }
 
@@ -154,7 +162,7 @@ impl NotifView {
 
     /// The window's height now, logical px.
     pub fn height(&self, cx: &App) -> f32 {
-        notif_model::height(self.content(cx))
+        notif_model::height_with(self.content(cx), !self.apps_off.is_empty())
     }
 
     fn refit(&mut self, cx: &mut Context<Self>) {
@@ -200,6 +208,7 @@ impl NotifView {
         .detach();
         let f = clock::system_formats();
         (self.date_pattern, self.am, self.pm) = (f.date, f.am, f.pm);
+        self.apps_off = load_apps_off();
         self.reported = self.height(cx);
         self.start_live(cx);
         notif_state::panel_open(true, cx);
@@ -272,7 +281,17 @@ impl NotifView {
         let ages = cx.spawn(async move |this, cx| {
             loop {
                 cx.background_executor().timer(AGE_EVERY).await;
-                if this.update(cx, |me, cx| if me.shown { cx.notify() }).is_err() {
+                if this
+                    .update(cx, |me, cx| {
+                        if me.shown {
+                            // (a mute may have run out meanwhile)
+                            me.apps_off = load_apps_off();
+                            me.refit(cx);
+                            cx.notify();
+                        }
+                    })
+                    .is_err()
+                {
                     break;
                 }
             }
@@ -373,6 +392,77 @@ impl NotifView {
             });
         })
         .detach();
+    }
+
+    /// Mutes a program for `secs` seconds, or turns its notifications off (`None`).
+    fn mute_app(&mut self, app_id: &str, name: &str, secs: Option<i64>, cx: &mut Context<Self>) {
+        let Some(file) = notif_state::mute_file() else { return };
+        let mut list = app_mute::load(&file);
+        let until = secs.map(|s| toasts::now_unix() + s);
+        if !app_mute::mute(&mut list, &app_mute::Registry, |l| app_mute::save(&file, l), app_id, name, until) {
+            log::warn!("notifications: a program could not be muted");
+        }
+        self.apps_off_changed(list, cx);
+    }
+
+    fn unmute_app(&mut self, app_id: &str, cx: &mut Context<Self>) {
+        let Some(file) = notif_state::mute_file() else { return };
+        let mut list = app_mute::load(&file);
+        if !app_mute::unmute(&mut list, &app_mute::Registry, |l| app_mute::save(&file, l), app_id) {
+            log::warn!("notifications: a program could not be unmuted");
+        }
+        self.apps_off_changed(list, cx);
+    }
+
+    fn apps_off_changed(&mut self, list: Vec<Muted>, cx: &mut Context<Self>) {
+        self.apps_off = list;
+        notif_state::mutes_changed(cx);
+        self.refit(cx);
+        cx.notify();
+    }
+
+    /// The three-dots menu of a program's heading.
+    fn app_menu(&self, app_id: String, name: String, pos: Point<Pixels>, window: &mut Window, cx: &mut Context<Self>) {
+        let me = cx.entity().downgrade();
+        let muting = |label: &'static str, secs: Option<i64>, icon: MenuIcon| {
+            let (me, id, name) = (me.clone(), app_id.clone(), name.clone());
+            Item::action(label, icon, move |_, cx| {
+                let _ = me.update(cx, |v, cx| v.mute_app(&id, &name, secs, cx));
+            })
+        };
+        let off = self.apps_off.iter().find(|m| m.aumid.eq_ignore_ascii_case(&app_id));
+        let items = match off {
+            Some(m) => {
+                let (me, id) = (me.clone(), app_id.clone());
+                vec![Item::action(unmute_label(m), MenuIcon::Lucide(L::Bell), move |_, cx| {
+                    let _ = me.update(cx, |v, cx| v.unmute_app(&id, cx));
+                })]
+            }
+            None => {
+                const HOUR: i64 = 60 * 60;
+                let times = [(t!("1 saat"), HOUR), (t!("8 saat"), 8 * HOUR), (t!("1 gün"), 24 * HOUR), (t!("1 hafta"), 7 * 24 * HOUR)];
+                let times = times.into_iter().map(|(label, secs)| muting(label, Some(secs), MenuIcon::None)).collect();
+                vec![Item::sub(t!("Bildirimleri sessize al"), MenuIcon::Lucide(L::BellOff), times), muting(t!("Bu uygulamanın bildirimlerini kapat"), None, MenuIcon::None)]
+            }
+        };
+        fluent_menu::show(Menu { quick: Vec::new(), items }, pos, window, cx);
+    }
+
+    /// The menu of the "muted programs" row: each program, turned on again by a click.
+    fn apps_off_menu(&self, pos: Point<Pixels>, window: &mut Window, cx: &mut Context<Self>) {
+        let me = cx.entity().downgrade();
+        let items = self
+            .apps_off
+            .iter()
+            .map(|m| {
+                let (me, id) = (me.clone(), m.aumid.clone());
+                Item::action(m.name.clone(), MenuIcon::Lucide(L::Bell), move |_, cx| {
+                    let _ = me.update(cx, |v, cx| v.unmute_app(&id, cx));
+                })
+                .hint(unmute_label(m))
+            })
+            .collect();
+        fluent_menu::show(Menu { quick: Vec::new(), items }, pos, window, cx);
     }
 
     fn clear_all(&mut self, cx: &mut Context<Self>) {
@@ -563,13 +653,23 @@ impl NotifView {
         let groups = self.groups.clone();
         let mut column = v_flex().id("notif-list").w_full().flex_1().min_h_0().gap(px(notif_model::GAP)).overflow_y_scroll().track_scroll(&self.scroll);
         let at = Instant::now();
-        for g in &groups {
+        for (at_group, g) in groups.iter().enumerate() {
             let name = if g.app.trim().is_empty() { notif_model::unknown_app(words).to_string() } else { g.app.clone() };
             let picture = self.picture(&g.app_id, &name, look, cx);
             // (a program's heading goes with the last of its notifications)
             let heading = g.items.iter().map(|&i| self.leave_state(snap.toasts[i].id, at).0).fold(0.0f32, f32::max);
+            // (a program without an id cannot be switched off: no button)
+            let dots = app_mute::mutable(&g.app_id).then(|| {
+                let (id, name) = (g.app_id.clone(), name.clone());
+                let button = panel_parts::round_button(("notif-app", at_group), L::Ellipsis, 24.0, look, None, Some(t!("Uygulama seçenekleri")), true)
+                    .on_click(cx.listener(move |this, ev: &ClickEvent, window, cx| this.app_menu(id.clone(), name.clone(), ev.position(), window, cx)));
+                div().flex_shrink_0().opacity(0.0).group_hover("notif-head", |s| s.opacity(1.0)).child(button)
+            });
+            let off = self.apps_off.iter().any(|m| m.aumid.eq_ignore_ascii_case(&g.app_id));
             column = column.child(
                 h_flex()
+                    .id(("notif-head", at_group))
+                    .group("notif-head")
                     .h(px(GROUP_H))
                     .flex_shrink_0()
                     .when(heading < 1.0, |d| d.opacity(heading))
@@ -577,7 +677,9 @@ impl NotifView {
                     .gap(px(8.))
                     .items_center()
                     .child(picture)
-                    .child(div().flex_1().min_w_0().truncate().text_sm().font_weight(FontWeight::SEMIBOLD).text_color(secondary).child(name)),
+                    .child(div().flex_1().min_w_0().truncate().text_sm().font_weight(FontWeight::SEMIBOLD).text_color(secondary).child(name))
+                    .when(off, |d| d.child(Icon::new(L::BellOff).size(px(14.)).text_color(secondary)))
+                    .children(dots),
             );
             for &i in &g.items {
                 column = column.child(self.render_item(&snap.toasts[i], removable, (now, today), look, words, cx));
@@ -640,6 +742,35 @@ impl NotifView {
                         .on_click(cx.listener(|this, _, _, cx| this.clear_all(cx))),
                 )
             })
+            .into_any_element()
+    }
+
+    /// The row under everything while some program is switched off: it is how they are turned on again.
+    fn render_apps_off(&self, look: &Look, cx: &mut Context<Self>) -> AnyElement {
+        let focus = self.stop("notif-apps-off", 0, cx);
+        let (hover, pressed, ring) = (look.pal.hover_fill().hsla(), look.pal.pressed_fill().hsla(), look.accent);
+        let secondary = look.pal.text_secondary().hsla();
+        h_flex()
+            .id("notif-apps-off")
+            .h(px(notif_model::FOOTER_H))
+            .flex_shrink_0()
+            .px(px(6.))
+            .gap(px(8.))
+            .items_center()
+            .rounded(px(8.))
+            .border_2()
+            .border_color(transparent_black())
+            .cursor_pointer()
+            .text_sm()
+            .text_color(secondary)
+            .track_focus(&focus)
+            .focus_visible(move |s| s.border_color(ring))
+            .hover(move |s| s.bg(hover))
+            .active(move |s| s.bg(pressed))
+            .child(Icon::new(L::BellOff).size(px(14.)))
+            .child(div().flex_1().min_w_0().truncate().child(t!("Sessize alınan uygulamalar")))
+            .child(self.apps_off.len().to_string())
+            .on_click(cx.listener(|this, ev: &ClickEvent, window, cx| this.apps_off_menu(ev.position(), window, cx)))
             .into_any_element()
     }
 
@@ -723,8 +854,9 @@ impl Render for NotifView {
             Some(s) => self.render_list(s, removable, &look, words, cx),
         };
         self.snapshot = snap;
+        let footer = (!self.apps_off.is_empty()).then(|| self.render_apps_off(&look, cx));
 
-        let body = v_flex().size_full().p(px(notif_model::PAD)).gap(px(notif_model::GAP)).opacity(frame.opacity).mt(px(frame.drop_px)).child(header).child(content);
+        let body = v_flex().size_full().p(px(notif_model::PAD)).gap(px(notif_model::GAP)).opacity(frame.opacity).mt(px(frame.drop_px)).child(header).child(content).children(footer);
         div()
             .id("notifications-panel")
             .relative()
@@ -772,6 +904,15 @@ impl Render for NotifView {
             })
             .into_any_element()
     }
+}
+
+fn load_apps_off() -> Vec<Muted> {
+    notif_state::mute_file().map(|f| app_mute::load(&f)).unwrap_or_default()
+}
+
+/// How a switched-off program is turned on again: a timed mute is "unmuted", the other "turned on".
+fn unmute_label(m: &Muted) -> &'static str {
+    if m.until.is_some() { t!("Sesi aç") } else { t!("Bildirimleri aç") }
 }
 
 /// The window to bring forward for a notification of `app_id`: the first (frontmost) window of the running app with that id.

@@ -29,6 +29,7 @@
 //! and the timing of the hint reads ([`HintTimer`]). The Windows
 //! calls are [`listener`] and [`hint`]; the clock conversions at the end of this file.
 
+pub mod app_mute;
 pub mod hint;
 pub mod listener;
 pub mod mute;
