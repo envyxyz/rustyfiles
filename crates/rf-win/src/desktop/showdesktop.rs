@@ -6,7 +6,7 @@
 //! against the user's windows.
 
 use rf_core::desktop::cover::Hwnd;
-use rf_core::desktop::cover::showdesktop::{Action, Now, State, Win};
+use rf_core::desktop::cover::showdesktop::{Action, Kind, Now, Screens, State, Win, is_candidate};
 
 /// What the driver needs of the system.
 pub trait WindowOps {
@@ -23,17 +23,23 @@ pub trait WindowOps {
     fn order(&self, top_to_bottom: &[Hwnd]);
     /// The cover windows go above the windows that stayed (`true`) or back to their place (`false`).
     fn raise_desktop(&self, raised: bool);
+    /// The screen (its monitor handle) the mouse is on.
+    fn cursor_screen(&self) -> Option<isize>;
+    /// The screen a window is on.
+    fn screen_of(&self, hwnd: Hwnd) -> Option<isize>;
 }
 
 /// Show Desktop / Minimize All over some [`WindowOps`].
 pub struct Driver<O: WindowOps> {
     pub ops: O,
     state: State,
+    /// What was put away on one screen only (`toggle_on_cursor_screen`).
+    screens: Screens,
 }
 
 impl<O: WindowOps> Driver<O> {
     pub fn new(ops: O) -> Driver<O> {
-        Driver { ops, state: State::default() }
+        Driver { ops, state: State::default(), screens: Screens::default() }
     }
 
     /// Something we minimized has not been brought back.
@@ -74,6 +80,26 @@ impl<O: WindowOps> Driver<O> {
         let z = self.ops.z_order();
         let now = self.ops.now(self.state.remembered());
         let action = self.state.toggle_show_desktop(&z, &now);
+        self.run(action);
+    }
+
+    /// Win+D for the screen the mouse is on, the other screens left as they are.
+    pub fn toggle_on_cursor_screen(&mut self) {
+        // (every screen's desktop was shown before the setting went on: that is undone first, or our desktop would stay raised)
+        if self.state.showing() {
+            let now = self.ops.now(self.state.remembered());
+            let action = self.state.undo(&now);
+            let brought_back = matches!(&action, Action::Restore { windows, .. } if !windows.is_empty());
+            self.run(action);
+            if brought_back {
+                return;
+            }
+        }
+        let Some(screen) = self.ops.cursor_screen() else { return };
+        let mut z = self.ops.z_order();
+        z.retain(|w| is_candidate(w, Kind::ShowDesktop) && self.ops.screen_of(w.hwnd) == Some(screen));
+        let now = self.ops.now(self.screens.remembered(screen));
+        let action = self.screens.toggle(screen, &z, &now);
         self.run(action);
     }
 
@@ -194,6 +220,14 @@ impl WindowOps for SystemOps {
         super::cover::set_raised(raised);
         super::cover::reinsert_all();
     }
+
+    fn cursor_screen(&self) -> Option<isize> {
+        crate::switcher::source::monitor_at_cursor().map(|m| m.handle)
+    }
+
+    fn screen_of(&self, hwnd: Hwnd) -> Option<isize> {
+        crate::dock::monitors::monitor_of_window(hwnd)
+    }
 }
 
 /// Puts `top_to_bottom` in that order, each right under the one before it, and activates the first. Windows that are gone or hung
@@ -224,12 +258,14 @@ mod tests {
     struct Fake {
         z: RefCell<Vec<Win>>,
         log: RefCell<Vec<String>>,
+        /// The screen the mouse is on. A window is on the screen of its tens: 10, 11 on screen 1, 20 on screen 2.
+        cursor: std::cell::Cell<isize>,
     }
 
     impl Fake {
         fn new(handles: &[Hwnd]) -> Fake {
             let z = handles.iter().map(|&h| Win { hwnd: h, visible: true, cloaked: false, tool_window: false, minimizable: true, minimized: false, ours: false, shell: false, speck: false }).collect();
-            Fake { z: RefCell::new(z), log: RefCell::new(Vec::new()) }
+            Fake { z: RefCell::new(z), log: RefCell::new(Vec::new()), cursor: std::cell::Cell::new(1) }
         }
         fn set(&self, h: Hwnd, f: impl FnOnce(&mut Win)) {
             if let Some(w) = self.z.borrow_mut().iter_mut().find(|w| w.hwnd == h) {
@@ -263,6 +299,12 @@ mod tests {
         fn raise_desktop(&self, raised: bool) {
             self.log.borrow_mut().push(format!("desktop {}", if raised { "up" } else { "down" }));
         }
+        fn cursor_screen(&self) -> Option<isize> {
+            Some(self.cursor.get())
+        }
+        fn screen_of(&self, hwnd: Hwnd) -> Option<isize> {
+            Some(hwnd / 10)
+        }
     }
 
     #[test]
@@ -275,6 +317,32 @@ mod tests {
         assert_eq!(d.ops.log()[4..], ["desktop down", "restore 30", "restore 20", "restore 10", "order [10, 20, 30]"]);
         assert!(!d.showing());
         assert!(d.ops.z_order().iter().all(|w| !w.minimized));
+    }
+
+    #[test]
+    fn on_one_screen_only_the_windows_there_go_and_come_back() {
+        let mut d = Driver::new(Fake::new(&[10, 20, 11, 21]));
+        d.toggle_on_cursor_screen();
+        assert_eq!(d.ops.log(), ["min 10", "min 11"], "screen 2 is left alone and the desktop is not raised over it");
+        d.ops.cursor.set(2);
+        d.toggle_on_cursor_screen();
+        assert_eq!(d.ops.log()[2..], ["min 20", "min 21"]);
+        d.ops.cursor.set(1);
+        d.toggle_on_cursor_screen();
+        assert_eq!(d.ops.log()[4..], ["restore 11", "restore 10", "order [10, 11]"]);
+        d.ops.cursor.set(2);
+        d.toggle_on_cursor_screen();
+        assert_eq!(d.ops.log()[7..], ["restore 21", "restore 20", "order [20, 21]"]);
+    }
+
+    #[test]
+    fn a_desktop_shown_on_every_screen_is_undone_first() {
+        let mut d = Driver::new(Fake::new(&[10, 20]));
+        d.toggle_show_desktop();
+        d.toggle_on_cursor_screen();
+        assert_eq!(d.ops.log()[3..], ["desktop down", "restore 20", "restore 10", "order [10, 20]"]);
+        d.toggle_on_cursor_screen();
+        assert_eq!(d.ops.log()[7..], ["min 10"]);
     }
 
     #[test]
