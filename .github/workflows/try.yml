@@ -2,7 +2,7 @@
 name: Try
 on:
   push:
-    branches: [test-dock-per-display]
+    branches: [ameer/test-dock-per-display]
 permissions:
   contents: read
 jobs:
