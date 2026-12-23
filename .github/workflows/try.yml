@@ -1,6 +1,7 @@
 # Only on this fork's test branch, never part of a pull request.
 name: Try
 on:
+  workflow_dispatch:
   push:
     branches: [ameer/test-dock-divider]
 permissions:
