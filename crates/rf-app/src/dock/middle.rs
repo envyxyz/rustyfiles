@@ -71,6 +71,23 @@ const PRESS_DIM: f32 = 0.78;
 /// How long an app's sound level stays on its icon after the wheel was turned over it.
 const VOL_HUD_FOR: Duration = Duration::from_millis(1300);
 /// A wheel event that comes in pixels (a touchpad): this many are a line.
+/// How wide the dividing line's resize area is along the Dock, dock units (the line itself is much thinner).
+const RESIZE_HIT: f32 = 18.0;
+/// Size permille a logical px of a resize drag is worth: about what keeps the Dock's edge under the pointer.
+const RESIZE_PERMILLE_PER_PX: f32 = 14.0;
+
+/// `size` (permille) `steps` steps of the size slider on, kept in its range.
+fn stepped_size(size: u16, steps: i32) -> u16 {
+    use rf_win::dock::size_live::{MAX, MIN, STEP};
+    (i32::from(size) + steps * i32::from(STEP)).clamp(i32::from(MIN), i32::from(MAX)) as u16
+}
+
+/// The size of a resize drag that began at `start` and went `px` logical px away from the screen edge: whole steps.
+fn dragged_size(start: u16, px: f32) -> u16 {
+    let steps = (px * RESIZE_PERMILLE_PER_PX / f32::from(rf_win::dock::size_live::STEP)).round();
+    stepped_size(start, steps as i32)
+}
+
 const WHEEL_PX_PER_LINE: f32 = 16.0;
 
 /// A sound level shown on an app's icon: the app, its level after the wheel (`None`: it has no sound to turn), and which showing it is.
@@ -230,6 +247,10 @@ pub struct MiddleIsland {
     /// Every slot as it was drawn last (x, width; the window's units): what a drag measures the pointer against.
     last_slots: Vec<(f32, f32)>,
     /// The look at Escape and the buttons while an icon is in the hand.
+    /// The Dock is being resized by its dividing line (`resize_pressed`): the task that follows the pointer.
+    resize: Option<Task<()>>,
+    /// Part notches of the wheel over the dividing line.
+    resize_rest: f32,
     drag_watch: Option<gpui_kit::Task<()>>,
     /// The icon in the hand as a picture under the pointer, while the pointer is off this island (on its way to the left one): the
     /// island cannot draw outside its own window (`rf_win::dock::ghost`).
@@ -330,6 +351,8 @@ impl MiddleIsland {
             swallow_click: false,
             right: reorder::RightGuard::default(),
             last_slots: Vec::new(),
+            resize: None,
+            resize_rest: 0.0,
             drag_watch: None,
             ghost: None,
             wanting: Vec::new(),
@@ -1003,6 +1026,75 @@ impl MiddleIsland {
             let _ = this.update(cx, |me, cx| me.volume_shown(key, level, cx));
         })
         .detach();
+    }
+
+    /// The wheel over the dividing line: one step of the size slider a notch, up is bigger.
+    fn resize_scrolled(&mut self, ev: &ScrollEvent, cx: &mut Context<Self>) {
+        if self.drag.is_some() || self.resize.is_some() {
+            return;
+        }
+        let lines = match ev.delta {
+            ScrollDelta::Lines(p) => if p.y != 0.0 { p.y } else { p.x },
+            ScrollDelta::Pixels(p) => f32::from(p.y) / WHEEL_PX_PER_LINE,
+        };
+        let notches = rf_win::appvolume::take_notches(&mut self.resize_rest, rf_win::appvolume::notches_of_lines(lines, rf_win::appvolume::wheel_lines()));
+        if notches == 0 {
+            return;
+        }
+        let mon = self.mon;
+        // (outside this view's update: resizing updates the middle islands)
+        cx.defer(move |cx| {
+            let now = host::size_permille_on(mon, cx);
+            let next = stepped_size(now, notches);
+            if next != now {
+                host::resize_by_hand(mon, next, true, cx);
+            }
+        });
+    }
+
+    /// The left button went down on the dividing line: the Dock follows the pointer until the button is up. The pointer is read
+    /// from the system, so it may leave the island's window (which changes its size under it meanwhile).
+    fn resize_pressed(&mut self, scale: f32, cx: &mut Context<Self>) {
+        let Some(from) = rf_win::dock::panel::cursor() else { return };
+        // (the bell goes to rest: the line stands still)
+        self.pointer_left(cx);
+        let mon = self.mon;
+        let vertical = host::vertical(cx);
+        let start = host::size_permille_on(mon, cx);
+        self.resize = Some(cx.spawn(async move |this, cx| {
+            let mut size = start;
+            // (a drag that came back to where it began still has to be ended: the dock has been following it)
+            let mut moved = false;
+            loop {
+                cx.background_executor().timer(Duration::from_millis(16)).await;
+                let done = !rf_win::dock::panel::any_button_down() || rf_win::dock::dragkeys::escape_down();
+                // (away from the screen edge the Dock stands at is bigger: up, or left of a Dock on the right)
+                let next = rf_win::dock::panel::cursor().map_or(size, |to| {
+                    let px = if vertical { from.0 - to.0 } else { from.1 - to.1 };
+                    dragged_size(start, px as f32 / scale)
+                });
+                let changed = next != size;
+                size = next;
+                moved |= changed;
+                if this.update(cx, |_, cx| super::thin::pointer_on_island(mon, cx)).is_err() {
+                    break;
+                }
+                // (not inside the view's update: resizing updates the middle islands)
+                if done {
+                    if moved {
+                        cx.update(|cx| host::resize_by_hand(mon, size, true, cx));
+                    }
+                    let _ = this.update(cx, |me, cx| {
+                        me.resize = None;
+                        cx.notify();
+                    });
+                    break;
+                }
+                if changed {
+                    cx.update(|cx| host::resize_by_hand(mon, size, false, cx));
+                }
+            }
+        }));
     }
 
     /// A sound level (the app's own, or the system's with `dock_scroll_volume_overall`) was turned (or found to be none): its icon
@@ -2223,6 +2315,34 @@ impl Render for MiddleIsland {
             }
         }
         cells.extend(held_cell);
+        // The line between the apps and the places resizes the Dock, unless it is locked (drawn last: over its neighbours).
+        let handle = (!cx.global::<Settings>().dock_lock_icons)
+            .then(|| self.items.windows(2).position(|p| matches!(p, [DockItem::Separator, DockItem::Place(_)])))
+            .flatten();
+        if let Some(ix) = handle {
+            let Draw { x, w, .. } = draws[ix];
+            let (at, along) = (x + w / 2.0 - RESIZE_HIT / 2.0, RESIZE_HIT);
+            cells.push(
+                div()
+                    .id("dock-resize")
+                    .absolute()
+                    .when(!vertical, |d| d.left(u(at)).bottom(u(mb)).w(u(along)).h(px(glass_h)).cursor(CursorStyle::ResizeUpDown))
+                    .when(vertical, |d| d.top(u(at)).right(u(mb)).h(u(along)).w(px(glass_h)).cursor(CursorStyle::ResizeLeftRight))
+                    // (the row's bell does not follow the pointer here, so the line does not move away from under it)
+                    .on_mouse_move(cx.listener(move |me, _: &MouseMoveEvent, _, cx| {
+                        if me.drag.is_none() {
+                            super::thin::pointer_on_island(mon, cx);
+                            cx.stop_propagation();
+                        }
+                    }))
+                    .on_mouse_down(MouseButton::Left, cx.listener(|me, _: &MouseDownEvent, window, cx| {
+                        cx.stop_propagation();
+                        me.resize_pressed(window.scale_factor(), cx);
+                    }))
+                    .on_scroll(cx.listener(|me, ev: &ScrollEvent, _, cx| me.resize_scrolled(ev, cx)))
+                    .into_any_element(),
+            );
+        }
 
         // The glass paints its own fill only while the engine's glass is not running. The window is bigger than the glass, so the fill is
         // the glass's rectangle in it (`pic.glass`), not the whole view; its colours are the tone's, as on main.
@@ -2253,6 +2373,10 @@ impl Render for MiddleIsland {
                     .top(px(0.))
                     .size_full()
                     .on_mouse_move(cx.listener(move |me, ev: &MouseMoveEvent, _, cx| {
+                        // (resizing by the dividing line: the bell stays at rest)
+                        if me.resize.is_some() {
+                            return;
+                        }
                         // (an icon being picked up or in the hand: the bell stays where it was held)
                         if me.drag_pointer(ev, cx) {
                             // (a thin dock stays grown while an icon is carried along it)
@@ -2821,5 +2945,28 @@ mod tests {
         assert!(host.contains("d.tucked || d.fullscreen"), "away is tucked or full-screen");
         assert!(host.contains("visibility_changed"), "a visibility change re-tells at once");
         assert!(text.contains("pub fn visibility_changed"), "the middle island re-tells on a visibility change");
+    }
+}
+
+#[cfg(test)]
+mod resize_tests {
+    use super::{dragged_size, stepped_size};
+
+    #[test]
+    fn a_step_is_five_percent_and_stays_in_range() {
+        assert_eq!(stepped_size(1000, 1), 1050);
+        assert_eq!(stepped_size(1000, -2), 900);
+        assert_eq!(stepped_size(1500, 1), 1500);
+        assert_eq!(stepped_size(500, -1), 500);
+    }
+
+    #[test]
+    fn a_drag_moves_in_whole_steps_from_where_it_began() {
+        assert_eq!(dragged_size(1000, 0.0), 1000);
+        assert_eq!(dragged_size(1000, 1.0), 1000);
+        assert_eq!(dragged_size(1000, 4.0), 1050);
+        assert_eq!(dragged_size(1000, -4.0), 950);
+        assert_eq!(dragged_size(1000, 1000.0), 1500);
+        assert_eq!(dragged_size(1000, -1000.0), 500);
     }
 }

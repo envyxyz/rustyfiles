@@ -97,7 +97,7 @@ fn send(permille: u16, released: bool, cx: &App) {
 
 /// A stamp that is later than every stamp this process made before: the time in milliseconds, or one more than the last when the clock
 /// has not moved (or went back).
-fn next_stamp() -> u64 {
+pub(super) fn next_stamp() -> u64 {
     static LAST: Mutex<u64> = Mutex::new(0);
     let now = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_millis() as u64);
     let mut last = LAST.lock().unwrap_or_else(|p| p.into_inner());

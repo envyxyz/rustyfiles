@@ -845,6 +845,41 @@ pub fn content_on(mon: MonId, cx: &App) -> Content {
     cx.try_global::<Host>().and_then(|h| h.dock(mon)).map_or(Content::HOME, |d| d.content)
 }
 
+/// The size set for the Dock on this monitor, permille: its display's own if it has one, else the Dock's.
+pub(super) fn size_permille_on(mon: MonId, cx: &App) -> u16 {
+    let Some(h) = cx.try_global::<Host>() else { return cx.global::<Settings>().dock_size.permille() };
+    let own = h.dock(mon).and_then(|d| h.prefs.own(&d.key));
+    super::size_pref::display_size(h.prefs.size, own).permille()
+}
+
+/// The Dock was resized by hand on this monitor (its dividing line): what this display uses is changed at once, as a drag of the
+/// size slider does it, and written to the settings file when `released`. Not to be called inside a middle island's update.
+pub(super) fn resize_by_hand(mon: MonId, permille: u16, released: bool, cx: &mut App) {
+    let Some(host) = host_mut(cx) else { return };
+    let own = host.dock(mon).map(|d| d.key.clone()).filter(|k| host.prefs.display_sizes.contains_key(k));
+    let percent = permille / 10;
+    match &own {
+        Some(key) => {
+            if let Some(o) = host.prefs.display_sizes.get_mut(key) {
+                o.size = percent;
+            }
+            perform(if released { size_live::AT_REST } else { size_live::WHILE_DRAGGING }, cx);
+            cx.refresh_windows();
+        }
+        None => on_size_message(SizeMsg { stamp: super::size_slider::next_stamp(), permille, released }, cx),
+    }
+    if released {
+        crate::settings::update(cx, move |s| match own {
+            Some(key) => {
+                if let Some(o) = s.dock_display_sizes.get_mut(&key) {
+                    o.size = percent;
+                }
+            }
+            None => s.dock_size = super::size_pref::DockSizePref::from_permille(permille),
+        });
+    }
+}
+
 /// The dock's size factor on this monitor (1.0 before the dock has published its environment). The home dock's is the global `Env`'s.
 pub fn size_on(mon: MonId, cx: &App) -> f32 {
     env_on(mon, cx).size
